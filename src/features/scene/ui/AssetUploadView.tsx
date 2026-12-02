@@ -1,6 +1,14 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, FileUp, RefreshCw, Upload } from 'lucide-react';
-import { type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react';
+import {
+    type FormEvent,
+    type ReactNode,
+    useCallback,
+    useEffect,
+    useEffectEvent,
+    useRef,
+    useState,
+} from 'react';
 import { toast } from 'sonner';
 import { cn } from '@/shared/lib/cn';
 import { AUDIO_TAG_OPTIONS } from '@/shared/scene/audio-kind';
@@ -22,6 +30,8 @@ import { useAuth } from '../../auth';
 import { profileKey } from '../../profile';
 import { importAccept, importHint, readModelDocument, validateImport } from '../model/import-asset';
 import { AssetMediaPreview, useFileUrl } from './AssetMediaPreview';
+import type { CapturedModelThumbnail } from './ModelPreview';
+import { ModelThumbnailField } from './ModelThumbnailField';
 
 const stageLabels = {
     signing: 'Đang chuẩn bị tải tệp…',
@@ -31,6 +41,21 @@ const stageLabels = {
 export type AssetUploadCompletion = {
     processing: boolean;
 };
+
+export type QueuedLibraryUpload = Pick<
+    Asset,
+    | 'id'
+    | 'type'
+    | 'name'
+    | 'format'
+    | 'sizeBytes'
+    | 'createdAt'
+    | 'categoryId'
+    | 'authorName'
+    | 'license'
+    | 'sourceUrl'
+    | 'tags'
+> & { status: 'PROCESSING' };
 
 export function AssetUploadView({
     type,
@@ -50,13 +75,20 @@ export function AssetUploadView({
     onBusyChange: (busy: boolean) => void;
     onDirtyChange?: (dirty: boolean) => void;
     onUploaded?: (completion: AssetUploadCompletion) => void;
-    library?: { fields: ReactNode; onFileNameChange: (name: string) => void };
+    library?: {
+        fields: (disabled: boolean) => ReactNode;
+        getFields: () => CompleteAssetBody['library'] | null;
+        onQueued?: ((asset: QueuedLibraryUpload) => void) | undefined;
+        onDismiss: () => void;
+        onFileNameChange: (name: string) => void;
+    };
     typeField?: ReactNode;
 }) {
     const forLibrary = Boolean(library);
     const standalone = Boolean(library || typeField);
     const [dragging, setDragging] = useState(false);
     const [controlsTarget] = useState<HTMLDivElement | null>(null);
+    const [previewToolsTarget, setPreviewToolsTarget] = useState<HTMLDivElement | null>(null);
     const { user } = useAuth(),
         cache = useQueryClient();
     const [file, setFile] = useState<File | null>(null),
@@ -66,21 +98,34 @@ export function AssetUploadView({
         [stage, setStage] = useState<UploadStage | null>(null),
         [progress, setProgress] = useState(0);
     const [checkpoint, setCheckpoint] = useState<UploadCheckpoint | null>(null),
-        [assetId, setAssetId] = useState<string | null>(null);
+        [assetId, setAssetId] = useState<string | null>(null),
+        [libraryQueued, setLibraryQueued] = useState(false),
+        [thumbnail, setThumbnail] = useState<{
+            dataUrl: string;
+            source: 'auto' | 'manual' | 'file';
+        } | null>(null);
     const active = useRef<AbortController | null>(null),
         version = useRef(0),
         input = useRef<HTMLInputElement>(null),
-        metadata = useRef<CompleteAssetBody | null>(null);
+        captureThumbnailRef = useRef<(() => boolean) | null>(null),
+        metadata = useRef<CompleteAssetBody | null>(null),
+        finishedLibraryUpload = useRef<string | null>(null);
     const url = useFileUrl(file),
-        busy = Boolean(stage) || pending;
+        busy = Boolean(stage) || pending,
+        fieldsLocked = busy || Boolean(assetId) || Boolean(checkpoint?.uploaded);
+    const handleCapturedThumbnail = useCallback((capture: CapturedModelThumbnail) => {
+        setThumbnail((current) =>
+            capture.source === 'auto' && current !== null ? current : capture,
+        );
+    }, []);
     useEffect(() => {
         onBusyChange(Boolean(stage) || reading);
         return () => onBusyChange(false);
     }, [stage, reading, onBusyChange]);
     useEffect(() => {
-        onDirtyChange?.(Boolean(file) && !assetId);
+        onDirtyChange?.(Boolean(file) && (!assetId || (forLibrary && !libraryQueued)));
         return () => onDirtyChange?.(false);
-    }, [file, assetId, onDirtyChange]);
+    }, [file, assetId, forLibrary, libraryQueued, onDirtyChange]);
     useEffect(
         () => () => {
             active.current?.abort();
@@ -95,16 +140,37 @@ export function AssetUploadView({
         refetchInterval: (query) => (query.state.data?.status === 'PROCESSING' ? 2000 : false),
         retry: false,
     });
+    const ready = result.data?.status === 'READY',
+        failed = result.data?.status === 'FAILED',
+        waitingForLibrary = forLibrary && !!assetId && !ready && !failed && !result.isError,
+        canReplaceFailed = forLibrary && failed,
+        fileLocked = busy || (!canReplaceFailed && Boolean(assetId || checkpoint?.uploaded));
+    const libraryStatus = waitingForLibrary
+        ? 'Đang xử lý tài nguyên…'
+        : forLibrary && pending
+          ? 'Đang thêm vào thư viện dùng chung…'
+          : null;
+    const notifyLibraryReady = useEffectEvent((asset: Asset) => {
+        if (finishedLibraryUpload.current === asset.id) return;
+        finishedLibraryUpload.current = asset.id;
+        onChoose(asset);
+    });
     useEffect(() => {
-        if (result.data?.status === 'READY')
-            void cache.invalidateQueries({ queryKey: profileKey(user?.id || '') });
-    }, [result.data?.status, cache, user?.id]);
+        if (forLibrary && result.data?.status === 'READY' && result.data.scope === 'library')
+            notifyLibraryReady(result.data);
+    }, [forLibrary, result.data]);
+    useEffect(() => {
+        if (ready) void cache.invalidateQueries({ queryKey: profileKey(user?.id || '') });
+    }, [ready, cache, user?.id]);
     async function selectFile(selected: File | null) {
-        if (!selected || busy || active.current || assetId || checkpoint?.uploaded) return;
+        if (!selected || fileLocked || active.current) return;
         const generation = ++version.current;
         setReading(true);
         setError(null);
         setFile(null);
+        setThumbnail(null);
+        setAssetId(null);
+        setLibraryQueued(false);
         setCheckpoint(null);
         metadata.current = null;
         setProgress(0);
@@ -125,6 +191,8 @@ export function AssetUploadView({
     async function submit(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
         if (!file || reading || busy || active.current || assetId) return;
+        const libraryFields = library?.getFields();
+        if (library && !libraryFields) return;
         const form = new FormData(event.currentTarget),
             controller = new AbortController();
         active.current = controller;
@@ -134,7 +202,13 @@ export function AssetUploadView({
             const body =
                 checkpoint?.uploaded && metadata.current
                     ? metadata.current
-                    : completeAssetForm(form);
+                    : {
+                          ...completeAssetForm(
+                              form,
+                              type === 'MODEL' ? thumbnail?.dataUrl : undefined,
+                          ),
+                          ...(libraryFields ? { library: libraryFields } : {}),
+                      };
             metadata.current = body;
             const uploaded = await runAssetUpload({
                 api: assetsApi,
@@ -162,6 +236,23 @@ export function AssetUploadView({
                     uploaded.asset,
                 );
             if (!onUploaded) setAssetId(uploaded.asset.id);
+            if (library && body.library && uploaded.processing && uploaded.libraryRequested) {
+                setLibraryQueued(true);
+                library.onQueued?.({
+                    id: uploaded.asset.id,
+                    type: uploaded.asset.type,
+                    name: body.name || file.name,
+                    status: 'PROCESSING',
+                    format: file.name.match(/\.([^.]+)$/)?.[1] ?? '',
+                    sizeBytes: uploaded.asset.sizeBytes,
+                    createdAt: new Date().toISOString(),
+                    categoryId: body.library.categoryId ?? null,
+                    authorName: body.library.authorName,
+                    license: body.library.license,
+                    sourceUrl: body.library.sourceUrl ?? null,
+                    tags: body.tags ?? [],
+                });
+            }
             void cache.invalidateQueries({ queryKey: assetKeys.lists(user?.id || '') });
             void cache.invalidateQueries({ queryKey: profileKey(user?.id || '') });
             onUploaded?.({ processing: uploaded.processing });
@@ -184,13 +275,12 @@ export function AssetUploadView({
         metadata.current = null;
         setError('Đã dừng tải. Bạn có thể thử lại hoặc chọn tệp khác.');
     }
-    const ready = result.data?.status === 'READY',
-        failed = result.data?.status === 'FAILED';
     const replaceFile = (
         <Button
             variant={standalone ? 'outline' : 'ghost'}
             size="sm"
-            disabled={busy || Boolean(assetId) || reading || Boolean(checkpoint?.uploaded)}
+            className="shrink-0"
+            disabled={fileLocked || reading}
             onClick={() => input.current?.click()}
         >
             Thay tệp
@@ -204,7 +294,7 @@ export function AssetUploadView({
                 hidden
                 type="file"
                 accept={importAccept[type]}
-                disabled={busy || Boolean(assetId)}
+                disabled={fileLocked}
                 onChange={(event) => {
                     void selectFile(event.currentTarget.files?.[0] || null);
                     event.currentTarget.value = '';
@@ -214,15 +304,18 @@ export function AssetUploadView({
                 className={cn(
                     'min-h-0 flex-1 px-6 py-4',
                     standalone && 'overflow-y-auto',
-                    typeField && 'max-sm:px-4',
-                    forLibrary && 'px-1 py-2',
+                    typeField && !forLibrary && 'max-sm:px-4',
+                    forLibrary && 'px-0 py-1',
                 )}
             >
                 <div
                     className={cn(
-                        'grid h-full min-h-0 grid-cols-[minmax(0,1fr)_280px] grid-rows-[minmax(0,1fr)] gap-6',
+                        'grid h-full min-h-0 grid-cols-[minmax(0,1fr)_300px] grid-rows-[minmax(0,1fr)] gap-6',
                         standalone &&
-                            'max-sm:h-auto max-sm:grid-cols-1 max-sm:grid-rows-none max-sm:gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(260px,38%)]',
+                            !forLibrary &&
+                            'max-sm:h-auto max-sm:grid-cols-1 max-sm:grid-rows-none max-sm:gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(320px,350px)]',
+                        forLibrary &&
+                            'gap-5 max-sm:h-auto max-sm:grid-cols-1 max-sm:grid-rows-none max-sm:gap-4 sm:grid-cols-[minmax(0,1fr)_clamp(400px,38vw,484px)]',
                     )}
                 >
                     <section
@@ -234,7 +327,7 @@ export function AssetUploadView({
                         data-dragging={dragging}
                         onDragOver={(event) => {
                             event.preventDefault();
-                            if (!busy && !assetId && !checkpoint?.uploaded) setDragging(true);
+                            if (!fileLocked) setDragging(true);
                         }}
                         onDragLeave={(event) => {
                             if (!event.currentTarget.contains(event.relatedTarget as Node | null))
@@ -243,7 +336,7 @@ export function AssetUploadView({
                         onDrop={(event) => {
                             event.preventDefault();
                             setDragging(false);
-                            if (busy) return;
+                            if (fileLocked) return;
                             if (event.dataTransfer.files.length !== 1) {
                                 toast.error('Mỗi lần tải một tệp. Hãy chọn một tệp để tiếp tục.');
                                 return;
@@ -252,13 +345,37 @@ export function AssetUploadView({
                         }}
                     >
                         {standalone && file && (
-                            <div className="flex shrink-0 justify-end px-3 pt-3">{replaceFile}</div>
+                            <div className="flex shrink-0 items-center justify-between gap-3 border-border border-b bg-surface px-4 py-2.5">
+                                <span
+                                    className="min-w-0 truncate font-medium text-muted-foreground text-xs"
+                                    title={file.name}
+                                >
+                                    {file.name}
+                                </span>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                    <div
+                                        ref={setPreviewToolsTarget}
+                                        className={cn(
+                                            'flex items-center gap-1',
+                                            type === 'MODEL' && 'min-h-8',
+                                        )}
+                                    />
+                                    {replaceFile}
+                                </div>
+                            </div>
                         )}
                         {url ? (
                             <AssetMediaPreview
                                 type={type}
                                 url={url}
-                                modelOptions={{ controlsTarget, fileSize: file?.size }}
+                                modelOptions={{
+                                    controlsTarget,
+                                    toolsTarget: standalone ? previewToolsTarget : null,
+                                    fileSize: file?.size,
+                                    captureMode: type === 'MODEL',
+                                    onThumbnailCapture: handleCapturedThumbnail,
+                                    captureActionRef: captureThumbnailRef,
+                                }}
                             />
                         ) : (
                             <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
@@ -288,12 +405,26 @@ export function AssetUploadView({
                     </section>
                     <FieldGroup
                         className={cn(
-                            'min-h-0 gap-4 overflow-y-auto [&_[data-slot=alert]]:m-0 [&_[data-slot=alert]]:py-2 [&_[data-slot=field-label]]:m-0 [&_[data-slot=input]]:mt-0 [&_[data-slot=input]]:min-h-10 [&_[data-slot=input]]:text-sm [&_[data-slot=select-trigger]]:mt-0',
+                            'min-h-0 gap-4 overflow-y-auto [&_[data-slot=alert]]:m-0 [&_[data-slot=alert]]:py-2 [&_[data-slot=field-label]]:m-0 [&_[data-slot=input]]:mt-0 [&_[data-slot=select-trigger]]:mt-0',
                             standalone && 'gap-3 max-sm:overflow-visible',
+                            forLibrary && '-mx-1 px-1 py-0.5',
                         )}
                     >
-                        {typeField}
-                        {library?.fields}
+                        {typeField && (
+                            <fieldset className="contents" disabled={waitingForLibrary}>
+                                {typeField}
+                            </fieldset>
+                        )}
+                        {type === 'MODEL' && file && (
+                            <ModelThumbnailField
+                                src={thumbnail?.dataUrl ?? null}
+                                source={thumbnail?.source ?? 'auto'}
+                                captureActionRef={captureThumbnailRef}
+                                onUpload={(dataUrl) => setThumbnail({ dataUrl, source: 'file' })}
+                                disabled={fieldsLocked}
+                            />
+                        )}
+                        {library?.fields(busy || reading || waitingForLibrary)}
                         {!forLibrary && (
                             <Field>
                                 <FieldLabel htmlFor="scene-import-name">Tên tài nguyên</FieldLabel>
@@ -304,21 +435,13 @@ export function AssetUploadView({
                                     onChange={(event) => setName(event.currentTarget.value)}
                                     maxLength={150}
                                     required
-                                    disabled={
-                                        !file ||
-                                        busy ||
-                                        Boolean(assetId) ||
-                                        Boolean(checkpoint?.uploaded)
-                                    }
+                                    disabled={!file || fieldsLocked}
                                     placeholder="Tên tài nguyên"
                                 />
                             </Field>
                         )}
                         {!forLibrary && (
-                            <Field
-                                data-collapsed={Boolean(stage || assetId || checkpoint?.uploaded)}
-                                className="data-[collapsed=true]:hidden"
-                            >
+                            <Field>
                                 <FieldLabel htmlFor="scene-import-tags">
                                     {type === 'AUDIO' ? 'Loại âm thanh' : 'Nhãn'}{' '}
                                     {type !== 'AUDIO' && (
@@ -333,27 +456,17 @@ export function AssetUploadView({
                                         name="tags"
                                         defaultValue={'bgm'}
                                         options={AUDIO_TAG_OPTIONS}
-                                        disabled={
-                                            !file ||
-                                            busy ||
-                                            Boolean(assetId) ||
-                                            Boolean(checkpoint?.uploaded)
-                                        }
+                                        disabled={!file || fieldsLocked}
                                     />
                                 ) : (
                                     <Input
                                         id="scene-import-tags"
                                         name="tags"
-                                        disabled={
-                                            !file ||
-                                            busy ||
-                                            Boolean(assetId) ||
-                                            Boolean(checkpoint?.uploaded)
-                                        }
+                                        disabled={!file || fieldsLocked}
                                         placeholder="động vật, tự nhiên"
                                     />
                                 )}
-                                <FieldDescription className="text-xs [@media(max-height:700px)]:hidden">
+                                <FieldDescription className="text-xs">
                                     {type === 'AUDIO'
                                         ? 'Chọn BGM, SFX hoặc Voice.'
                                         : 'Phân cách bằng dấu phẩy. Tối đa 20 nhãn.'}
@@ -390,7 +503,7 @@ export function AssetUploadView({
                                 Tệp đã tải xong. Chỉ cần xác nhận lại.
                             </p>
                         )}
-                        {assetId && (
+                        {assetId && !(forLibrary && (waitingForLibrary || ready)) && (
                             <div role="status" className="flex flex-col gap-2 text-sm">
                                 {ready ? (
                                     <span className="flex items-center gap-2">
@@ -421,9 +534,7 @@ export function AssetUploadView({
                                             Đang xử lý tài nguyên…
                                         </span>
                                         <p className="text-muted-foreground text-xs">
-                                            {forLibrary
-                                                ? 'Bạn có thể quay lại danh sách trong lúc chờ.'
-                                                : 'Bạn có thể về thư viện trong lúc chờ xử lý.'}
+                                            Bạn có thể về thư viện trong lúc chờ xử lý.
                                         </p>
                                     </>
                                 )}
@@ -435,29 +546,52 @@ export function AssetUploadView({
             <div
                 className={cn(
                     'flex shrink-0 flex-wrap items-center justify-between gap-3 border-border border-t px-6 py-3',
-                    typeField && 'max-sm:px-4',
+                    typeField && !forLibrary && 'max-sm:px-4',
                     forLibrary && 'mt-3 px-0 pb-0',
                 )}
             >
-                <p className="text-muted-foreground text-xs">
-                    {forLibrary
-                        ? 'Tệp được lưu vào kho cá nhân trước khi thêm vào thư viện.'
-                        : assetId
-                          ? 'Tài nguyên đã lưu trong thư viện của bạn.'
-                          : onUploaded
-                            ? 'Tệp được lưu vào tài nguyên cá nhân của bạn.'
-                            : 'Tải lên trước, sau đó chọn thêm vào trang.'}
-                </p>
-                <div className="ml-auto flex flex-wrap items-center justify-end gap-3">
+                <div role="status" className="flex min-w-0 items-start gap-2 text-xs">
+                    {libraryStatus ? (
+                        <>
+                            <Spinner className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                            <p className="m-0 leading-5">
+                                <span className="font-medium">{libraryStatus}</span>
+                                {waitingForLibrary && (
+                                    <span className="ml-1 text-muted-foreground">
+                                        {libraryQueued
+                                            ? 'Có thể đóng hộp thoại. Hệ thống sẽ tự thêm khi xử lý xong.'
+                                            : 'Hệ thống sẽ kiểm tra tài nguyên khi xử lý xong.'}
+                                    </span>
+                                )}
+                            </p>
+                        </>
+                    ) : (
+                        <p className="m-0 text-muted-foreground">
+                            {forLibrary
+                                ? 'Tài nguyên sẽ được thêm vào thư viện dùng chung sau khi xử lý.'
+                                : assetId
+                                  ? 'Tài nguyên đã lưu trong thư viện của bạn.'
+                                  : onUploaded
+                                    ? 'Tệp được lưu vào tài nguyên cá nhân của bạn.'
+                                    : 'Tải lên trước, sau đó chọn thêm vào trang.'}
+                        </p>
+                    )}
+                </div>
+                <div className="ml-auto flex min-h-10 flex-wrap items-center justify-end gap-3">
                     {stage && stage !== 'completing' && (
                         <Button variant="ghost" onClick={cancel}>
                             Dừng tải
                         </Button>
                     )}
                     {!busy && (
-                        <Button variant="ghost" onClick={onBack}>
+                        <Button
+                            variant="ghost"
+                            onClick={libraryQueued ? library?.onDismiss : onBack}
+                        >
                             {forLibrary
-                                ? 'Quay lại'
+                                ? libraryQueued
+                                    ? 'Đóng'
+                                    : 'Quay lại'
                                 : onUploaded
                                   ? 'Hủy'
                                   : assetId
@@ -466,18 +600,16 @@ export function AssetUploadView({
                         </Button>
                     )}
                     {assetId ? (
-                        <Button
-                            disabled={!ready || result.isFetching || pending}
-                            onClick={() => {
-                                if (result.data?.status === 'READY') onChoose(result.data);
-                            }}
-                        >
-                            {forLibrary
-                                ? pending
-                                    ? 'Đang thêm…'
-                                    : 'Thêm vào thư viện'
-                                : 'Thêm vào trang'}
-                        </Button>
+                        (!forLibrary || (ready && !pending)) && (
+                            <Button
+                                disabled={!ready || result.isFetching || pending}
+                                onClick={() => {
+                                    if (result.data?.status === 'READY') onChoose(result.data);
+                                }}
+                            >
+                                {forLibrary ? 'Thêm vào thư viện' : 'Thêm vào trang'}
+                            </Button>
+                        )
                     ) : (
                         <Button type="submit" disabled={!file || reading || busy}>
                             {busy ? <Spinner /> : <Upload data-icon="inline-start" />}
@@ -485,7 +617,9 @@ export function AssetUploadView({
                                 ? 'Đang tải…'
                                 : checkpoint?.uploaded
                                   ? 'Thử xác nhận lại'
-                                  : 'Tải lên'}
+                                  : forLibrary
+                                    ? 'Tải lên thư viện'
+                                    : 'Tải lên'}
                         </Button>
                     )}
                 </div>
