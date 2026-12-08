@@ -23,18 +23,21 @@ import {
 } from '@/shared/ui/primitives/dropdown-menu';
 import { Spinner } from '@/shared/ui/primitives/spinner';
 import { ThemeSwitcher } from '@/shared/ui/ThemeSwitcher';
+import { OpenAppQrPopover } from './OpenAppQrPopover';
 import { getStudioSection } from './studio-navigation';
 
-type Panel = 'account' | 'notifications' | null;
+type Panel = 'account' | 'notifications' | 'app' | null;
 type AccountVariant = 'full' | 'compact' | 'menu';
 
 function SignedInActions({
     user,
     variant,
+    showOpenApp = false,
     children,
 }: {
     user: AuthUser & Partial<Pick<Me, 'avatarUrl'>>;
     variant: AccountVariant;
+    showOpenApp?: boolean;
     children?: ReactNode;
 }) {
     const [panel, setPanel] = useState<Panel>(null);
@@ -135,14 +138,21 @@ function SignedInActions({
     if (variant === 'menu') return accountMenuItems;
 
     return (
-        <div className="header-account-actions flex items-center gap-1.5 sm:gap-3 min-[360px]:gap-2">
+        <div className="header-account-actions flex items-center gap-0.5 sm:gap-3 min-[360px]:gap-1 min-[420px]:gap-2">
             <NotificationsPopover
                 userId={user.id}
                 open={panel === 'notifications'}
-                preventCloseFocus={panel === 'account'}
+                preventCloseFocus={panel === 'account' || panel === 'app'}
                 onOpenChange={(open) => changePanel('notifications', open)}
             />
             <ThemeSwitcher placement="header" />
+            {showOpenApp && (
+                <OpenAppQrPopover
+                    open={panel === 'app'}
+                    preventCloseFocus={panel === 'account' || panel === 'notifications'}
+                    onOpenChange={(open) => changePanel('app', open)}
+                />
+            )}
             <DropdownMenu
                 modal={false}
                 open={panel === 'account'}
@@ -232,7 +242,8 @@ function SignedInActions({
                         clearTimeout(timer.current);
                     }}
                     onCloseAutoFocus={(event) => {
-                        if (hover.current || panel === 'notifications') event.preventDefault();
+                        if (hover.current || panel === 'notifications' || panel === 'app')
+                            event.preventDefault();
                     }}
                 >
                     {accountMenuItems}
@@ -245,10 +256,12 @@ function SignedInActions({
 export function HeaderAccountActions({
     variant = 'full',
     showStudio = false,
+    showOpenApp = false,
     children,
 }: {
     variant?: AccountVariant;
     showStudio?: boolean;
+    showOpenApp?: boolean;
     children?: ReactNode;
 }) {
     const { user } = useAuth();
@@ -269,7 +282,7 @@ export function HeaderAccountActions({
         ) : null;
 
     return account ? (
-        <div className="flex items-center gap-1.5 sm:gap-3 min-[360px]:gap-2">
+        <div className="flex items-center gap-0.5 sm:gap-3 min-[360px]:gap-1 min-[420px]:gap-2">
             {showStudio && (
                 <Button
                     asChild
@@ -287,7 +300,12 @@ export function HeaderAccountActions({
                     </Link>
                 </Button>
             )}
-            <SignedInActions key={`${account.id}:${pathname}`} user={account} variant={variant} />
+            <SignedInActions
+                key={`${account.id}:${pathname}`}
+                user={account}
+                variant={variant}
+                showOpenApp={showOpenApp}
+            />
         </div>
     ) : null;
 }
