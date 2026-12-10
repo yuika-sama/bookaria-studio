@@ -18,12 +18,14 @@ export function LoadingBoundary({
     editor = false,
     compact = false,
     message,
+    onLoadingChange,
 }: {
     children: ReactNode;
     fullScreen?: boolean;
     editor?: boolean;
     compact?: boolean;
     message?: string;
+    onLoadingChange?: (loading: boolean) => void;
 }) {
     const parent = useContext(RouteLoadingContext);
     const boot = useRef(fullScreen ? document.getElementById('app-entry-loading') : null);
@@ -32,6 +34,11 @@ export function LoadingBoundary({
     const frame = useRef<number | null>(null);
     const completion = useRef<(() => void) | undefined>(undefined);
     const [loading, setLoading] = useState(Boolean(boot.current));
+    const onLoadingChangeRef = useRef(onLoadingChange);
+    onLoadingChangeRef.current = onLoadingChange;
+    useLayoutEffect(() => {
+        onLoadingChangeRef.current?.(loading);
+    }, [loading]);
     const cancel = useCallback(() => {
         if (frame.current !== null) cancelAnimationFrame(frame.current);
         frame.current = null;
@@ -96,6 +103,7 @@ export function LoadingBoundary({
             {loading && !boot.current && (
                 <div
                     ref={host}
+                    data-loading-overlay=""
                     className={
                         fullScreen
                             ? 'fixed inset-0 z-50 overflow-y-auto'
